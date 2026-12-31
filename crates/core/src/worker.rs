@@ -2,13 +2,6 @@
 // Copyright (C) 2026 Patrick Weppelmann
 
 //! The pipeline runs in its own thread: capture -> sample -> WLED.
-//!
-//! Keeping it out of the GUI has two reasons: the frame rate stays stable no
-//! matter what the UI does, and on Linux the window can stay pixel-identical
-//! while it is not focused. That matters there because an ambilight captures
-//! its own window - if the window keeps redrawing (live preview, fps text, LED
-//! bar) it feeds its own output back into the capture and flickers. Windows
-//! and macOS exclude our window from the capture instead.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,19 +10,16 @@ use std::time::{Duration, Instant};
 use crate::capture::{CaptureOptions, CaptureStatus, ScreenCapture, SharedFrame};
 use crate::config::Config;
 use crate::engine::Engine;
+use crate::mode::ModeController;
 
-/// Everything the UI reads from the pipeline in one snapshot.
 #[derive(Clone)]
 pub struct Stats {
     pub status: CaptureStatus,
-    /// real resolution of the captured screen (e.g. 2560x1440), 0 if unknown
     pub screen: (u32, u32),
-    /// size of the capture buffer
     pub dims: (u32, u32),
     pub fps_in: f32,
     pub fps_out: f32,
     pub sample_us: u128,
-    /// connection state per device id (outputs that are open)
     pub devices: std::collections::HashMap<String, crate::output::Status>,
 }
 
@@ -49,33 +39,23 @@ impl Default for Stats {
 
 pub struct Shared {
     cfg: Mutex<Config>,
-    /// bumped whenever `cfg` changes, so the worker only clones on change
     cfg_version: AtomicU64,
-    /// colours that went out on the wire, per device
     pub last: Mutex<Vec<Vec<[u8; 3]>>>,
-    /// latest capture frame, for the preview
     pub frame: Mutex<SharedFrame>,
     pub stats: Mutex<Stats>,
     pub paused: Arc<AtomicBool>,
-    /// bump to (re)start the screen capture
     restart: AtomicU64,
 }
 
 impl Shared {
     pub fn set_config(&self, cfg: &Config) {
         let mut c = self.cfg.lock().unwrap();
-        // The portal token is owned by the pipeline. The UI holds a copy from
-        // its last snapshot, and portal tokens are single use: taking the UI's
-        // (possibly stale) token would make the next start ask again. Only
-        // `clear_restore_token` may drop it.
         let token = c.settings.restore_token.take();
         *c = cfg.clone();
         c.settings.restore_token = token;
         c.sanitize();
         self.cfg_version.fetch_add(1, Ordering::Release);
     }
-    /// Forget the portal token, so the next capture start asks again. Written
-    /// to disk at once, otherwise the old token would come back on restart.
     pub fn clear_restore_token(&self) {
         let snapshot = {
             let mut c = self.cfg.lock().unwrap();
@@ -97,8 +77,6 @@ impl Shared {
     pub fn stats(&self) -> Stats {
         self.stats.lock().unwrap().clone()
     }
-    /// The capture may hand out a new portal token; store it in the config.
-    /// Returns true when the token changed (and the config should be saved).
     fn store_token(&self, token: String) -> bool {
         let mut c = self.cfg.lock().unwrap();
         if c.settings.restore_token.as_ref() != Some(&token) {
@@ -114,7 +92,6 @@ impl Shared {
 pub struct Pipeline {
     pub shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
-    /// set by the pipeline thread when it has closed every output
     finished: Arc<AtomicBool>,
 }
 
@@ -125,8 +102,6 @@ impl Drop for Pipeline {
 }
 
 impl Shared {
-    /// Gemeinsamer Zustand ohne laufende Pipeline. `Pipeline::start` baut ihn
-    /// so; das Fenster bekommt ihn in Tests ohne Aufnahme und ohne Geräte.
     pub fn new(cfg: &Config) -> Arc<Self> {
         Arc::new(Shared {
             cfg: Mutex::new(cfg.clone()),
@@ -167,9 +142,6 @@ impl Pipeline {
         }
     }
 
-    /// Stop the pipeline and wait up to `wait` until every output is closed
-    /// (Razer session ended, Govee/Nanoleaf handed back). Never blocks longer:
-    /// a hanging capture backend must not keep the app from quitting.
     pub fn shutdown(&self, wait: Duration) {
         self.stop.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + wait;
@@ -179,11 +151,6 @@ impl Pipeline {
     }
 }
 
-/// Capture settings that need a restart of the screen capture when they change.
-///
-/// On Linux both the frame rate and the resolution are handled *inside* the
-/// running capture (the portal session is expensive and does not always survive
-/// being renegotiated), so neither appears here.
 fn capture_key(cfg: &Config) -> (u32, usize, u32) {
     let width = if cfg!(target_os = "linux") {
         0
@@ -199,9 +166,6 @@ fn capture_key(cfg: &Config) -> (u32, usize, u32) {
 }
 
 fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
-    // Two sources, never both in the pipeline: the screen (portal) and the
-    // test picture. Switching keeps the portal session alive - re-negotiating
-    // it on every switch is what used to leave the preview black.
     let mut screen: Option<ScreenCapture> = None;
     let mut test: Option<ScreenCapture> = None;
     let mut capture_cfg = (0u32, 0usize, 0u32);
@@ -209,6 +173,8 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
     let mut cfg = shared.config();
     let mut cfg_seen = shared.cfg_version.load(Ordering::Acquire);
     let mut engine = Engine::new(&cfg, 320, 180);
+    let mut modes = ModeController::new();
+    modes.sync(&cfg);
     let mut last = Instant::now();
     let mut next_tick = Instant::now();
     let mut last_seq = 0u64;
@@ -219,10 +185,9 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
         if v != cfg_seen {
             cfg = shared.config();
             cfg_seen = v;
+            modes.sync(&cfg);
         }
 
-        // Run on a fine grid that is a multiple of the wanted rate, so per-device
-        // caps land on exact values (50 -> 150 Hz, 60 -> 120 Hz, ...).
         let fps = cfg.settings.target_fps.clamp(1, 240) as f32;
         let mult = (120.0 / fps).ceil().max(1.0);
         let tick_hz = (fps * mult).min(240.0);
@@ -235,7 +200,6 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
 
         let test_mode = cfg.settings.test_image;
         if test_mode {
-            // the test picture needs no permission and starts in milliseconds
             if test.is_none() {
                 test = Some(ScreenCapture::start(CaptureOptions {
                     width: cfg.settings.capture_width,
@@ -247,7 +211,7 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             }
         } else {
             if let Some(old) = test.take() {
-                old.stop(); // the test picture is the cheap one: stop it at once
+                old.stop();
             }
             let restart = shared.restart.load(Ordering::Relaxed);
             let key = capture_key(&cfg);
@@ -255,7 +219,7 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
                 restart_seen = restart;
                 capture_cfg = key;
                 if let Some(old) = screen.take() {
-                    old.stop(); // never block the pipeline on a portal teardown
+                    old.stop();
                 }
                 screen = Some(ScreenCapture::start(CaptureOptions {
                     width: cfg.settings.capture_width,
@@ -273,16 +237,12 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             screen.as_ref()
         };
         if let Some(c) = active {
-            // a new resolution is a width change for the running backend
             c.set_width(cfg.settings.capture_width);
         }
         let frame = active.map(|c| c.frame());
         if !test_mode {
             if let Some(c) = screen.as_ref() {
                 if let Some(t) = c.restore_token() {
-                    // Portal tokens are single use: every start hands out a
-                    // new one. Write it at once, or the next start of the app
-                    // asks for permission again.
                     if shared.store_token(t) {
                         shared.config().save();
                     }
@@ -298,7 +258,6 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
         engine.paused = shared.paused.load(Ordering::Relaxed);
         engine.tick(&cfg, frame.as_ref(), dt);
 
-        // incoming frame rate
         if let Some(f) = frame.as_ref() {
             if f.seq != last_seq {
                 last_seq = f.seq;
@@ -342,9 +301,8 @@ fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             st.sample_us = engine.last_sample_us;
         }
     }
+    drop(modes);
     engine.shutdown();
-    // never join a capture here: a portal or GStreamer teardown can hang, and
-    // the app must still be able to quit
     if let Some(c) = screen.take() {
         c.stop();
     }
@@ -359,8 +317,6 @@ mod tests {
 
     #[test]
     fn a_mode_switch_must_not_recreate_the_screen_capture() {
-        // the worker switches the source; the portal session stays alive, so
-        // the screen does not have to be negotiated again on every switch
         let mut cfg = Config::default();
         let before = capture_key(&cfg);
         cfg.settings.test_image = true;

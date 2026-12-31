@@ -2,20 +2,18 @@
 // Copyright (C) 2026
 
 //! Operating-mode transitions for Screen / Audio / Hybrid.
-//!
-//! Keeps the existing Screen (DDP) path intact. Audio starts Sound Sync and
-//! asks WLED to receive; Hybrid is prepared but the screen-colour layer still
-//! needs a verified WLED-side effect (see ADR 0005).
 
 use crate::audio::AudioEngine;
 use crate::config::{Config, DeviceKind, OperatingMode};
-use crate::output::wled::{audio_control, session::SegmentSnapshot};
+use crate::output::wled::{
+    audio_control,
+    layer_control::{BlendMode, HybridLayout},
+    session::{self, SegmentSnapshot},
+};
 
-/// Owns mode-specific resources and applies transitions when the config changes.
 pub struct ModeController {
     mode: OperatingMode,
     audio: Option<AudioEngine>,
-    /// Segment backups keyed by WLED host, taken before leaving Screen.
     backups: Vec<SegmentSnapshot>,
 }
 
@@ -32,7 +30,6 @@ impl ModeController {
         self.mode
     }
 
-    /// Apply config changes. Safe to call every pipeline tick; only acts on change.
     pub fn sync(&mut self, cfg: &Config) {
         let want = cfg.settings.operating_mode;
         if want == self.mode {
@@ -65,12 +62,31 @@ impl ModeController {
             OperatingMode::Hybrid => {
                 self.backup_segments(cfg);
                 for host in wled_hosts(cfg) {
-                    let _ = audio_control::enter_audio_mode(&host, &cfg.settings.audio_effect);
+                    let leds = cfg
+                        .devices
+                        .iter()
+                        .find(|d| d.host == host)
+                        .map(|d| d.led_count)
+                        .unwrap_or(1);
+                    let fx = audio_control::find_effect_index(host, &cfg.settings.audio_effect)
+                        .unwrap_or(0);
+                    let layout = HybridLayout {
+                        led_count: leds,
+                        audio_fx: fx,
+                        blend: BlendMode::Screen,
+                    };
+                    let _ = audio_control::enter_audio_mode(host, &cfg.settings.audio_effect);
+                    let _ = session::http_post_json(
+                        host,
+                        "/json/state",
+                        &layout.to_state_json(),
+                        std::time::Duration::from_millis(800),
+                    );
                 }
                 self.start_audio(cfg);
                 eprintln!(
-                    "mode: Hybrid active – screen layer needs a verified WLED effect; \
-                     audio layer is running via Sound Sync"
+                    "mode: Hybrid – audio layer + segment layout applied; \
+                     screen colour layer still experimental (ADR 0005)"
                 );
             }
         }

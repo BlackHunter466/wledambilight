@@ -13,6 +13,7 @@ pub mod config;
 pub mod discovery;
 pub mod engine;
 pub mod i18n;
+pub mod mode;
 pub mod output;
 pub mod sampler;
 pub mod telemetry;

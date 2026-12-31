@@ -7,6 +7,7 @@
 //! ([`worker::Shared`]) und schreibt Änderungen als ganze [`config::Config`]
 //! zurück. Alles hier ist ohne Fenster testbar.
 
+pub mod audio;
 pub mod capture;
 pub mod config;
 pub mod discovery;

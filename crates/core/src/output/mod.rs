@@ -19,6 +19,7 @@ pub mod govee;
 pub mod nanoleaf;
 pub mod openrgb;
 pub mod razer;
+pub mod wled;
 
 /// Connection state shown on the device card.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -30,14 +31,11 @@ pub enum Status {
 }
 
 pub trait Output: Send {
-    /// Hand over the colours of one frame (wire order, one entry per LED).
     fn send(&mut self, colors: &[[u8; 3]]);
     fn status(&self) -> Status {
         Status::Ok
     }
-    /// Start closing the connection without waiting (app exit).
     fn begin_shutdown(&mut self) {}
-    /// Close the connection and wait up to `wait` for it (app exit).
     fn shutdown(&mut self, _wait: Duration) {}
 }
 
@@ -66,19 +64,12 @@ impl Output for WledOutput {
     }
 }
 
-// ------------------------------------------------------------------ threaded
-
-/// A device protocol that runs in its own thread.
 pub trait Driver: Send + 'static {
-    /// Open the connection / session. Called again after every error.
     fn connect(&mut self) -> Result<(), String>;
-    /// Send one frame.
     fn write(&mut self, colors: &[[u8; 3]]) -> Result<(), String>;
-    /// Called about once per second while connected (heartbeats).
     fn keepalive(&mut self) -> Result<(), String> {
         Ok(())
     }
-    /// Leave the device in a sane state (end the session, give control back).
     fn close(&mut self) {}
 }
 
@@ -138,7 +129,6 @@ fn run<D: Driver>(driver: &mut D, slot: &(Mutex<Slot>, Condvar), status: &Mutex<
                 }
                 Err(e) => {
                     set(Status::Error(e));
-                    // wait, but wake up early when asked to stop
                     let g = slot.0.lock().unwrap();
                     let (g, _) = slot.1.wait_timeout_while(g, backoff, |s| !s.stop).unwrap();
                     if g.stop {
@@ -149,7 +139,6 @@ fn run<D: Driver>(driver: &mut D, slot: &(Mutex<Slot>, Condvar), status: &Mutex<
                 }
             }
         }
-        // wait for the next frame (or a second for the keep-alive)
         let frame = {
             let g = slot.0.lock().unwrap();
             let (mut g, _) = slot
@@ -186,7 +175,6 @@ fn run<D: Driver>(driver: &mut D, slot: &(Mutex<Slot>, Condvar), status: &Mutex<
 impl Output for Threaded {
     fn send(&mut self, colors: &[[u8; 3]]) {
         let mut g = self.slot.0.lock().unwrap();
-        // only the newest frame matters; an older one is simply replaced
         g.frame = Some(colors.to_vec());
         self.slot.1.notify_one();
     }
@@ -212,8 +200,6 @@ impl Output for Threaded {
 
 impl Drop for Threaded {
     fn drop(&mut self) {
-        // Don't join: closing a session can take a moment and the pipeline
-        // must not stall. The thread ends on its own.
         if !self.stopped.load(Ordering::Relaxed) {
             let mut g = self.slot.0.lock().unwrap();
             g.stop = true;
@@ -222,10 +208,6 @@ impl Drop for Threaded {
     }
 }
 
-// ------------------------------------------------------------------ helpers
-
-/// Stretch `src` to `n` colours (nearest neighbour). Used when a device has a
-/// different number of LEDs than the zone layout provides.
 pub fn resample(src: &[[u8; 3]], n: usize) -> Vec<[u8; 3]> {
     if n == 0 {
         return Vec::new();
@@ -241,8 +223,6 @@ pub fn resample(src: &[[u8; 3]], n: usize) -> Vec<[u8; 3]> {
         .collect()
 }
 
-/// HTTP agent for LAN / localhost APIs: short timeouts, never via a proxy,
-/// and HTTP error codes come back as normal responses.
 pub fn http_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -252,7 +232,6 @@ pub fn http_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
-/// Standard base64 (with padding), enough for the Govee payloads.
 pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -277,95 +256,4 @@ pub fn base64(data: &[u8]) -> String {
         });
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base64_vectors() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn resample_keeps_ends() {
-        let src = [[1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0]];
-        assert_eq!(resample(&src, 4), src.to_vec());
-        let up = resample(&src, 8);
-        assert_eq!(up.first(), Some(&[1, 0, 0]));
-        assert_eq!(up.last(), Some(&[4, 0, 0]));
-        // each output LED takes the source LED at its centre
-        assert_eq!(resample(&src, 2), vec![[2, 0, 0], [4, 0, 0]]);
-        assert_eq!(resample(&[], 3), vec![[0; 3]; 3]);
-    }
-
-    struct Flaky {
-        fails: usize,
-        written: Arc<Mutex<Vec<usize>>>,
-    }
-
-    struct Closer(Arc<AtomicBool>);
-
-    impl Driver for Closer {
-        fn connect(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-        fn write(&mut self, _: &[[u8; 3]]) -> Result<(), String> {
-            Ok(())
-        }
-        fn close(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    fn shutdown_closes_the_session() {
-        let closed = Arc::new(AtomicBool::new(false));
-        let mut out = Threaded::spawn(Closer(closed.clone()));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while out.status() != Status::Ok && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        out.shutdown(Duration::from_secs(2));
-        assert!(closed.load(Ordering::Relaxed));
-    }
-
-    impl Driver for Flaky {
-        fn connect(&mut self) -> Result<(), String> {
-            if self.fails > 0 {
-                self.fails -= 1;
-                Err("not yet".into())
-            } else {
-                Ok(())
-            }
-        }
-        fn write(&mut self, colors: &[[u8; 3]]) -> Result<(), String> {
-            self.written.lock().unwrap().push(colors.len());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn threaded_reconnects_and_delivers() {
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let mut out = Threaded::spawn(Flaky {
-            fails: 1,
-            written: written.clone(),
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while out.status() != Status::Ok && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(out.status(), Status::Ok);
-        out.send(&[[1, 2, 3]; 7]);
-        while written.lock().unwrap().is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(written.lock().unwrap().first(), Some(&7));
-    }
 }

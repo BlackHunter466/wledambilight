@@ -2,7 +2,7 @@
 // Copyright (C) 2026
 
 //! Audio capture and WLED Sound Sync V2.
-//! Windows-only for real capture; protocol path is cross-platform.
+//! Windows: WASAPI loopback → analyze → UDP. Other OS: silence (Windows-only feature).
 
 pub mod analyze;
 pub mod sound_sync;
@@ -11,7 +11,7 @@ pub mod sound_sync;
 pub mod capture_windows;
 
 use analyze::Analyzer;
-use sound_sync::{AudioSyncPacket, SoundSyncSender};
+use sound_sync::SoundSyncSender;
 
 #[derive(Debug, Clone, Default)]
 pub struct AudioSnapshot {
@@ -41,7 +41,7 @@ impl AudioEngine {
             .name("audio-sync".into())
             .spawn(move || {
                 if let Err(e) = run_loop(&target, stop_t, snap_t) {
-                    eprintln!("audio-sync: {e}");
+                    eprintln!("audio-sync: {e:#}");
                 }
             })?;
 
@@ -59,8 +59,7 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.join.take() {
             let _ = h.join();
         }
@@ -76,19 +75,42 @@ fn run_loop(
     let mut analyzer = Analyzer::default();
     let interval = std::time::Duration::from_millis(20);
 
+    #[cfg(target_os = "windows")]
+    let capture = match capture_windows::WasapiLoopback::start() {
+        Ok(c) => {
+            eprintln!("audio-sync: WASAPI loopback started → {target}");
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("audio-sync: WASAPI failed ({e:#}); sending silence");
+            None
+        }
+    };
+
     #[cfg(not(target_os = "windows"))]
     {
-        eprintln!(
-            "audio-sync: WASAPI loopback is Windows-only; sending silence to {target}"
-        );
+        eprintln!("audio-sync: WASAPI is Windows-only; silence → {target}");
     }
 
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         let t0 = std::time::Instant::now();
-        // WASAPI PCM not wired yet – silence envelope keeps the UDP path live.
-        let packet = analyzer.silence();
+        let packet = {
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(ref cap) = capture {
+                    let (samples, rate) = cap.read(2048);
+                    let rate = if rate == 0 { 44100 } else { rate };
+                    analyzer.process_mono(&samples, rate)
+                } else {
+                    analyzer.silence()
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                analyzer.silence()
+            }
+        };
         let _ = sender.send(&packet);
-
         if let Ok(mut g) = snapshot.lock() {
             g.volume_raw = packet.sample_raw;
             g.volume_smth = packet.sample_smth;
@@ -97,13 +119,11 @@ fn run_loop(
             g.major_peak = packet.FFT_MajorPeak;
             g.running = true;
         }
-
         let elapsed = t0.elapsed();
         if elapsed < interval {
             std::thread::sleep(interval - elapsed);
         }
     }
-
     if let Ok(mut g) = snapshot.lock() {
         g.running = false;
     }
